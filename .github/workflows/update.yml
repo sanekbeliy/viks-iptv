@@ -2,9 +2,7 @@ name: Update IPTV Playlist
 
 on:
   schedule:
-    # Запуск каждые 4 часа
     - cron: '0 */4 * * *'
-  # Возможность запустить вручную через вкладку Actions
   workflow_dispatch:
 
 permissions:
@@ -24,10 +22,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: |
-          pip install playwright
-          playwright install chromium
-          playwright install-deps chromium
+        run: pip install aiohttp
 
       - name: Run parser
         run: python parser.py
