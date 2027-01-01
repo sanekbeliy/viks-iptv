@@ -3,7 +3,7 @@ import aiohttp
 import re
 
 OUTPUT_FILE = "playlist.m3u"
-CONCURRENCY = 20  # Проверяем 20 каналов одновременно (весь процесс займет ~1-2 минуты)
+CONCURRENCY = 20
 
 # Открытые источники плейлистов без привязки к IP
 SOURCES = [
@@ -34,6 +34,7 @@ async def fetch_m3u(session, group_name, url):
     try:
         async with session.get(url, timeout=15) as resp:
             if resp.status != 200:
+                print(f"Ошибка {resp.status} при загрузке {url}")
                 return []
             text = await resp.text()
             lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -41,7 +42,6 @@ async def fetch_m3u(session, group_name, url):
             for i in range(len(lines)):
                 if lines[i].startswith("#EXTINF:"):
                     extinf = lines[i]
-                    # Ищем следующую строку со ссылкой
                     stream_url = ""
                     for j in range(i + 1, min(i + 4, len(lines))):
                         if lines[j].startswith("http"):
@@ -55,7 +55,6 @@ async def fetch_m3u(session, group_name, url):
                     if not is_relevant(title, extinf, group_name):
                         continue
 
-                    # Извлекаем логотип
                     logo_match = re.search(r'tvg-logo="([^"]*)"', extinf)
                     logo = logo_match.group(1) if logo_match else ""
 
@@ -76,7 +75,6 @@ async def check_stream(session, semaphore, ch):
             async with session.get(ch["url"], headers=headers, timeout=8) as resp:
                 if resp.status == 200:
                     content = await resp.text(errors="ignore")
-                    # Проверяем, что в ответе действительно видеоманифест HLS
                     if "#EXTM3U" in content or "#EXT-X-" in content:
                         return ch
         except Exception:
@@ -85,7 +83,7 @@ async def check_stream(session, semaphore, ch):
 
 async def main():
     async with aiohttp.ClientSession() as session:
-        print("Скачиваем списки каналов из открытых источников...")
+        print("Скачиваем списки каналов...")
         raw_channels = {}
         for group_name, url in SOURCES:
             found = await fetch_m3u(session, group_name, url)
