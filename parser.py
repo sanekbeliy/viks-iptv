@@ -1,11 +1,11 @@
 import asyncio
 import aiohttp
 import re
+from urllib.parse import urljoin
 
 OUTPUT_FILE = "playlist.m3u"
-CONCURRENCY = 30
+CONCURRENCY = 25
 
-# Крупные открытые источники без привязки к IP (склеены для защиты от обрезания)
 u_iptv = "https://" + "iptv-org." + "github.io/iptv/"
 u_gh = "https://" + "raw.githubusercontent." + "com/"
 
@@ -20,7 +20,6 @@ SOURCES = [
 
 EPG_URL = "http://" + "epg.one/" + "epg2.xml.gz"
 
-# Автоматическая сортировка по категориям по названию канала
 CATEGORY_RULES = [
     ("Фильмы и сериалы", ["кино", "фильм", "movie", "cinema", "сериал", "tv1000", "vip", "amedia", "fox", "hollywood", "paramount", "дом кино", "иллюзион", "нст", "страшное", "комедия", "боевик", "драма", "фантастика", "ужас", "kion", "okko", "start", "premier"]),
     ("Спорт", ["спорт", "sport", "матч", "футбол", "football", "кхл", "khl", "eurosport", "евроспорт", "setanta", "viasat sport", "боец", "бокс", "udar", "удар", "авто", "драйв", "экстрим", "охота", "рыбалка", "рыболов", "конный"]),
@@ -80,42 +79,64 @@ async def fetch_m3u(session, url):
         pass
     return channels
 
+async def verify_hls_deep(session, url, headers, depth=0):
+    if depth > 2:
+        return False
+    try:
+        async with session.get(url, headers=headers, timeout=6) as resp:
+            if resp.status != 200:
+                return False
+            content = await resp.text(errors="ignore")
+            if "#EXTM3U" not in content:
+                return False
+
+            # Берем первую не-комментарий строку (ссылку на вложенный m3u8 или видеосегмент)
+            sub_urls = [line.strip() for line in content.splitlines() if line.strip() and not line.startswith("#")]
+            if not sub_urls:
+                return False
+
+            next_url = urljoin(str(resp.url), sub_urls[0])
+
+            # Если это мастер-плейлист (ведет на другой .m3u8), проверяем его глубже
+            if ".m3u8" in next_url.lower():
+                return await verify_hls_deep(session, next_url, headers, depth + 1)
+
+            # Проверяем реальную загрузку первого видеосегмента (.ts / .m4s)
+            async with session.get(next_url, headers=headers, timeout=5) as seg_resp:
+                if seg_resp.status == 200:
+                    chunk = await seg_resp.content.read(512)
+                    return len(chunk) > 0
+    except Exception:
+        return False
+    return False
+
 async def check_stream(session, semaphore, ch):
     async with semaphore:
-        try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            async with session.get(ch["url"], headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    content = await resp.text(errors="ignore")
-                    if "#EXTM3U" in content or "#EXT-X-" in content:
-                        return ch
-        except Exception:
-            pass
-    return None
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        is_ok = await verify_hls_deep(session, ch["url"], headers)
+        return ch if is_ok else None
 
 async def main():
     async with aiohttp.ClientSession() as session:
-        print("Собираем каналы из нескольких открытых баз...")
+        print("Собираем каналы из открытых баз...")
         raw_channels = {}
         for url in SOURCES:
             found = await fetch_m3u(session, url)
             print(f"  Загружено {len(found)} из {url.split('/')[-1]}")
             for ch in found:
-                # Убираем дубли по ссылке
                 if ch["url"] not in raw_channels:
                     raw_channels[ch["url"]] = ch
 
         candidates = list(raw_channels.values())
-        print(f"Всего уникальных кандидатов: {len(candidates)}. Начинаем проверку...")
+        print(f"Всего кандидатов: {len(candidates)}. Запускаем глубокую проверку видеосегментов...")
 
         semaphore = asyncio.Semaphore(CONCURRENCY)
         tasks = [check_stream(session, semaphore, ch) for ch in candidates]
         checked = await asyncio.gather(*tasks)
 
         working = [ch for ch in checked if ch is not None]
-        # Сортируем каналы по категориям и алфавиту
         working.sort(key=lambda x: (x["group"], x["title"]))
-        print(f"Рабочих каналов после проверки: {len(working)}")
+        print(f"Гарантированно рабочих каналов: {len(working)}")
 
         m3u_lines = [f'#EXTM3U url-tvg="{EPG_URL}"']
         for ch in working:
@@ -125,7 +146,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! Сохранено {len(working)} каналов.")
+        print(f"Готово! Сохранено {len(working)} рабочих каналов.")
 
 if __name__ == "__main__":
     asyncio.run(main())
