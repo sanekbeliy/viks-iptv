@@ -58,8 +58,11 @@ FOREIGN_MARKERS = [
     " am", " az", " uz", " tj", " kz", " kg", "(de)", "(pl)", "(tr)", "(uk)", "(us)", "(it)", "(fr)", "(ro)", "(il)", "(es)"
 ]
 
-# Слова-признаки заглушек и заблокированных ключей внутри .m3u8
-STUB_MARKERS = ["stub", "/token.ts", "blocked", "ban.", "error", "expired", "no_stream", "dummy", "zaglushka"]
+# Признаки заглушек И зашифрованных DRM-потоков, которые не показывают без ключа
+STUB_AND_DRM_MARKERS = [
+    "stub", "/token.ts", "blocked", "ban.", "error", "expired", "no_stream", "dummy", "zaglushka",
+    "sample-aes", "widevine", "playready", "skd://", "urn:uuid"
+]
 
 def load_custom_lines():
     urls = list(DEFAULT_URLS)
@@ -76,15 +79,6 @@ def load_custom_lines():
                     if clean_name:
                         urls.append(TG_BASE + clean_name)
     return list(dict.fromkeys(urls))
-
-def is_blocked_domain(url):
-    try:
-        host = urlparse(url.split("|")[0]).netloc.lower().split(":")[0]
-        if host.endswith((".ru", ".su", ".by", ".xn--p1ai")):
-            return True
-    except Exception:
-        pass
-    return False
 
 def is_foreign_channel(title, orig_group):
     t_low = title.lower().strip()
@@ -158,9 +152,6 @@ def extract_from_m3u(text):
                     break
 
             if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
-                continue
-
-            if is_blocked_domain(stream_url):
                 continue
 
             grp_match = re.search(r'group-title="([^"]*)"', extinf)
@@ -239,7 +230,6 @@ def build_headers_for_channel(ch):
     return headers
 
 async def verify_real_stream(session, url, headers, depth=0):
-    """Проверяет манифест .m3u8 и отсеивает любые заглушки (stub / token.ts)"""
     if depth > 2:
         return False
     clean_url = url.split("|")[0]
@@ -252,22 +242,29 @@ async def verify_real_stream(session, url, headers, depth=0):
                 return False
 
             content_low = content.lower()
-            # ЖЕСТКАЯ ПРОВЕРКА НА ЗАГЛУШКИ (stub, token.ts и т.д.)
-            if any(marker in content_low for marker in STUB_MARKERS):
+            # Отсеиваем заглушки и DRM-шифрованные потоки
+            if any(marker in content_low for marker in STUB_AND_DRM_MARKERS):
                 return False
+
+            # Если есть шифрование AES-128, проверяем, доступен ли сам файл ключа
+            key_match = re.search(r'#EXT-X-KEY:METHOD=AES-128,URI="([^"]+)"', content, flags=re.IGNORECASE)
+            if key_match:
+                key_url = urljoin(str(resp.url), key_match.group(1))
+                async with session.get(key_url, headers=headers, timeout=4) as k_resp:
+                    if k_resp.status != 200:
+                        return False
 
             sub_urls = [line.strip() for line in content.splitlines() if line.strip() and not line.startswith("#")]
             if not sub_urls:
                 return False
 
             next_url = urljoin(str(resp.url), sub_urls[0])
-            if any(marker in next_url.lower() for marker in STUB_MARKERS):
+            if any(marker in next_url.lower() for marker in STUB_AND_DRM_MARKERS):
                 return False
 
             if ".m3u8" in next_url.lower():
                 return await verify_real_stream(session, next_url, headers, depth + 1)
 
-            # Проверяем скачивание реального видеосегмента
             async with session.get(next_url, headers=headers, timeout=4) as seg_resp:
                 if seg_resp.status == 200:
                     data = await seg_resp.content.read(1024)
@@ -297,7 +294,7 @@ async def main():
             raw_candidates.extend(extract_from_m3u(text))
 
         unique_candidates = list({ch["url"]: ch for ch in raw_candidates}.values())
-        print(f"Проверяем {len(unique_candidates)} каналов и отсеиваем заглушки (stub)...")
+        print(f"Проверяем {len(unique_candidates)} каналов (включая .ru, без DRM и заглушек)...")
 
         sem = asyncio.Semaphore(CONCURRENCY)
 
@@ -308,7 +305,7 @@ async def main():
 
         res = await asyncio.gather(*(check_one(c) for c in unique_candidates))
         alive_channels = [c for c in res if c is not None]
-        print(f"Реально показывающих каналов без заглушек: {len(alive_channels)}")
+        print(f"Реально показывающих каналов без шифрования и заглушек: {len(alive_channels)}")
 
         grouped_channels = {}
         for ch in alive_channels:
