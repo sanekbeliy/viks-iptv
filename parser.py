@@ -8,12 +8,12 @@ from urllib.parse import urljoin, urlparse
 OUTPUT_FILE = "playlist.m3u"
 CHANNELS_FILE = "channels.txt"
 CONCURRENCY = 15
-MAX_MIRRORS = 3  # Сколько разных зеркал сохранять на один канал
+MAX_MIRRORS = 3
 
 GH_RAW = "https://" + "raw.githubusercontent." + "com/"
-GH_API = "https://" + "api.github." + "com/"
 TG_BASE = "https://" + "t.me/s/"
 
+# Только проверенные русско-украинские агрегаторы
 DEFAULT_URLS = [
     GH_RAW + "SmartTVNews/iptv/master/playlist.m3u",
     GH_RAW + "Dimonchik24/IPTV/main/playlist.m3u",
@@ -52,11 +52,13 @@ SKIP_KEYWORDS = [
     "orig", " 50", "ещё больше листов", "community_content"
 ]
 
-FOREIGN_SUFFIXES = (
+# Зарубежные коды и слова, которые отсеивают любые иностранные версии каналов
+FOREIGN_MARKERS = [
     " de", " pl", " tr", " uk", " us", " it", " fr", " ro", " il", " es", " pt", " br",
     " se", " no", " dk", " fi", " nl", " cz", " hr", " rs", " bg", " gr", " ae", " qa",
-    " in", " kr", " jp", " cn", " ar", " mx", " au", " ca", " ee", " lv", " lt", " ge", " am", " az", " uz", " tj", " kz", " kg"
-)
+    " in", " kr", " jp", " cn", " ar", " mx", " au", " ca", " ee", " lv", " lt", " ge",
+    " am", " az", " uz", " tj", " kz", " kg", "(de)", "(pl)", "(tr)", "(uk)", "(us)", "(it)", "(fr)", "(ro)", "(il)", "(es)"
+]
 
 def load_custom_lines():
     urls = list(DEFAULT_URLS)
@@ -77,7 +79,8 @@ def load_custom_lines():
 def is_blocked_domain(url):
     try:
         host = urlparse(url).netloc.lower().split(":")[0]
-        if host.endswith((".ru", ".su", ".by")):
+        # Отбрасываем домены РФ/РБ и известные заблокированные CDN
+        if host.endswith((".ru", ".su", ".by", ".xn--p1ai")):
             return True
     except Exception:
         pass
@@ -87,16 +90,21 @@ def is_foreign_channel(title, orig_group):
     t_low = title.lower().strip()
     g_low = orig_group.lower().strip()
 
-    if t_low.endswith(FOREIGN_SUFFIXES):
+    # 1. Отсекаем любые коды стран в названии (например, "Discovery Channel PL" или "Fox TR")
+    if any(t_low.endswith(fm) or fm in t_low for fm in FOREIGN_MARKERS):
         return True
 
-    foreign_groups = ["турция", "индия", "румыния", "польша", "германия", "франция", "италия", "испания", "сша", "канада", "бразилия", "арабские", "армения", "грузия", "азербайджан", "узбекистан", "таджикистан", "литва", "латвия", "эстония", "чехия", "хорватия", "швеция", "норвегия", "дания", "финляндия", "нидерланды", "египет", "оаэ", "израиль", "киргизия", "казахстан", "молдавия", "беларусь"]
+    # 2. Отсекаем иностранные группы
+    foreign_groups = ["турция", "индия", "румыния", "польша", "германия", "франция", "италия", "испания", "сша", "канада", "бразилия", "арабские", "армения", "грузия", "азербайджан", "узбекистан", "таджикистан", "литва", "латвия", "эстония", "чехия", "хорватия", "швеция", "норвегия", "дания", "финляндия", "нидерланды", "египет", "оаэ", "израиль", "киргизия", "казахстан", "молдавия", "беларусь", "english", "usa", "uk", "germany", "france", "turkey", "poland", "spain", "italy", "romania", "india", "arabic"]
     if any(fg in g_low for fg in foreign_groups):
         return True
 
-    has_cyrillic = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', title))
-    known_latin = ["discovery", "national geographic", "nat geo", "animal planet", "history", "viju", "tv1000", "amedia", "fox", "fx", "hollywood", "paramount", "bcu", "cineman", "yosso", "liberty", "fresh", "magic", "brazzers", "hustler", "penthouse", "dorcel", "playboy", "redlight", "babes", "vivid", "private", "xxl", "ictv", "2+2", "1+1"]
-    if not has_cyrillic and not any(kl in t_low for kl in known_latin):
+    # 3. ЖЕСТКОЕ ПРАВИЛО: Если в названии нет ни одной русской/украинской буквы,
+    # пропускаем канал ТОЛЬКО если его исходная группа написана на кириллице!
+    has_cyrillic_title = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', title))
+    has_cyrillic_group = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', orig_group))
+    
+    if not has_cyrillic_title and not has_cyrillic_group:
         return True
 
     return False
@@ -150,7 +158,6 @@ def extract_from_m3u(text):
             if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
                 continue
 
-            # Сразу отбрасываем заблокированные домены (.ru, .su, .by)
             if is_blocked_domain(stream_url):
                 continue
 
@@ -180,41 +187,6 @@ def extract_from_m3u(text):
                 "q_rank": quality_rank(title)
             })
     return extracted
-
-async def discover_github_repos(session):
-    m3u_links = []
-    headers = {
-        "Accept": "application/vnd.github.v3+json",
-        "User-Agent": "IPTV-Auto-Collector"
-    }
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"token {token}"
-
-    queries = ["iptv m3u", "iptv ru", "iptv ua"]
-    for q in queries:
-        try:
-            params = {"q": q, "sort": "updated", "order": "desc", "per_page": 10}
-            async with session.get(GH_API + "search/repositories", headers=headers, params=params, timeout=10) as resp:
-                if resp.status != 200:
-                    continue
-                data = await resp.json()
-                for repo in data.get("items", []):
-                    full_name = repo.get("full_name")
-                    if not full_name:
-                        continue
-                    contents_url = f"{GH_API}repos/{full_name}/contents/"
-                    async with session.get(contents_url, headers=headers, timeout=8) as c_resp:
-                        if c_resp.status == 200:
-                            files = await c_resp.json()
-                            if isinstance(files, list):
-                                for f in files:
-                                    fname = f.get("name", "").lower()
-                                    if fname.endswith((".m3u", ".m3u8")) and f.get("download_url"):
-                                        m3u_links.append(f["download_url"])
-        except Exception:
-            pass
-    return list(dict.fromkeys(m3u_links))
 
 async def fetch_from_url_or_site(session, url, headers):
     texts = []
@@ -268,14 +240,11 @@ async def verify_stream(session, semaphore, ch):
     return None
 
 async def main():
-    custom_urls = load_custom_lines()
+    all_target_urls = load_custom_lines()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     async with aiohttp.ClientSession() as session:
-        print("Ищем свежие репозитории на GitHub...")
-        gh_urls = await discover_github_repos(session)
-        all_target_urls = list(dict.fromkeys(custom_urls + gh_urls))
-
+        print(f"Сканируем ваши источники ({len(all_target_urls)} шт.)...")
         all_texts = []
         for url in all_target_urls:
             res = await fetch_from_url_or_site(session, url, headers)
@@ -292,7 +261,7 @@ async def main():
             raw_candidates.extend(extract_from_m3u(text))
 
         unique_by_url = list({ch["url"]: ch for ch in raw_candidates}.values())
-        print(f"Отобрано кандидатов (без .ru доменов): {len(unique_by_url)}. Проверяем потоки...")
+        print(f"Отобрано кандидатов (только СНГ/Украина): {len(unique_by_url)}. Проверяем потоки...")
 
         semaphore = asyncio.Semaphore(CONCURRENCY)
         tasks = [verify_stream(session, semaphore, ch) for ch in unique_by_url]
@@ -301,7 +270,6 @@ async def main():
         alive = [ch for ch in checked if ch is not None]
         print(f"Рабочих потоков подтверждено: {len(alive)}")
 
-        # Группируем по чистому названию канала и оставляем до 3 зеркал с разных серверов
         grouped_channels = {}
         for ch in alive:
             base_key = f"{ch['group']}_{clean_base_name(ch['title'])}"
@@ -309,13 +277,11 @@ async def main():
 
         final_list = []
         for base_key, variants in grouped_channels.items():
-            # Сортируем варианты канала по качеству (4K -> FHD -> HD -> SD)
             variants.sort(key=lambda x: x["q_rank"])
             
             selected_mirrors = []
             used_domains = set()
             
-            # Сначала берем зеркала с разных серверов (доменов)
             for v in variants:
                 if len(selected_mirrors) >= MAX_MIRRORS:
                     break
@@ -323,14 +289,12 @@ async def main():
                     selected_mirrors.append(v)
                     used_domains.add(v["domain"])
             
-            # Если серверов меньше 3, добираем оставшиеся рабочие ссылки до MAX_MIRRORS
             for v in variants:
                 if len(selected_mirrors) >= MAX_MIRRORS:
                     break
                 if v not in selected_mirrors:
                     selected_mirrors.append(v)
 
-            # Подписываем зеркала [Зеркало 2], [Зеркало 3] для удобства в плеере
             for idx, m in enumerate(selected_mirrors, 1):
                 if idx > 1:
                     prefix, _, name_part = m["extinf"].partition(",")
@@ -352,7 +316,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! В playlist.m3u сохранено {len(final_list)} каналов (включая резервные зеркала).")
+        print(f"Готово! В playlist.m3u сохранено {len(final_list)} каналов (с зеркалами).")
 
 if __name__ == "__main__":
     asyncio.run(main())
