@@ -3,31 +3,25 @@ import aiohttp
 import re
 import glob
 import os
+from urllib.parse import urljoin
 
 OUTPUT_FILE = "playlist.m3u"
-CONCURRENCY = 50
+CHANNELS_FILE = "channels.txt"
+CONCURRENCY = 15
 
-# Публичные Telegram-каналы с ежедневными свежими листами (веб-версия t.me/s/...)
+GH_RAW = "https://" + "raw.githubusercontent." + "com/"
+GH_API = "https://" + "api.github." + "com/"
 TG_BASE = "https://" + "t.me/s/"
-TG_CHANNELS = [
-    TG_BASE + "community_content",
-    TG_BASE + "iptv_playlists",
-    TG_BASE + "iptv_m3u_free",
-    TG_BASE + "free_iptv_2025",
+
+# Базовые открытые источники
+DEFAULT_URLS = [
+    GH_RAW + "SmartTVNews/iptv/master/playlist.m3u",
+    GH_RAW + "Dimonchik24/IPTV/main/playlist.m3u",
+    GH_RAW + "spr24/iptv/main/playlist.m3u",
+    GH_RAW + "Free-TV/IPTV/master/playlists/playlist_ukraine.m3u8",
 ]
 
-ALLOWED_GROUPS = {
-    "Украина | Українські": "Украинские",
-    "Украинские": "Украинские",
-    "Украина": "Украинские",
-    "Кино": "Фильмовые",
-    "Фильмы": "Фильмовые",
-    "Фильмовые": "Фильмовые",
-    "Кинозалы": "Кинозалы",
-    "Познавательные": "Познавательные",
-    "Взрослые": "Взрослые",
-    "18+": "Взрослые"
-}
+EPG_URL = "http://" + "epg.one/" + "epg.xml.gz"
 
 GROUP_ORDER = [
     "Украинские",
@@ -37,8 +31,16 @@ GROUP_ORDER = [
     "Взрослые"
 ]
 
+GROUP_KEYWORDS = [
+    ("Украинские", ["украина", "українські", "1+1", "ictv", "стб", "новий", "інтер", "тет", "2+2", "суспільне", "перший", "бігуді", "плюсплюс", "піксель", "мега", "нтн", "к1", "к2", "еспресо", "прямий", "уніан", "сонце"]),
+    ("Кинозалы", ["кинозал", "bcu", "cineman", "yosso", "liberty", "fresh", "magic", "eye ", "mm ", "vf ", "pg ", "box ", "strahtv", "tviksel", "зал "]),
+    ("Фильмовые", ["кино", "фильм", "фільм", "сериал", "серіал", "viju", "tv1000", "amedia", "fox", "fx", "hollywood", "paramount", "дом кино", "иллюзион", "нст", "страшное", "комедия", "боевик", "драма", "ужас", "kion", "кион", "start", "дорама", "индийское", "мосфильм"]),
+    ("Познавательные", ["познавательн", "discovery", "дискавери", "national geographic", "nat geo", "history", "история", "animal", "планета", "наука", "техно", "travel", "приключения", "доктор", "еда", "кухня", "бобер", "бобёр", "galaxy", "365", "дикий", "охота", "рыбалка", "рыболов", "загород", "усадьба", "авто", "драйв", "зоо", "животных"]),
+    ("Взрослые", ["взросл", "18+", "xxx", "эротик", "brazzers", "hustler", "penthouse", "dorcel", "playboy", "русская ночь", "redlight", "babes", "vivid", "private", "xxl"]),
+]
+
 TOP_CHANNELS = [
-    "1+1", "ictv", "стб", "новий", "новый", "інтер", "интер", "тет", "2+2", "суспільне", "перший",
+    "1+1", "ictv", "стб", "новий", "інтер", "тет", "2+2", "суспільне", "перший",
     "viju+ premiere", "viju+ megahit", "viju tv1000", "кинопремьера", "кинохит", "киномикс", "дом кино", "amedia", "hollywood",
     "discovery", "national geographic", "nat geo", "animal planet", "history", "viju explore", "viju nature", "моя планета", "наука",
     "brazzers", "hustler", "penthouse", "dorcel", "русская ночь"
@@ -50,7 +52,60 @@ SKIP_KEYWORDS = [
     "orig", " 50", "ещё больше листов", "community_content"
 ]
 
-EPG_URL = "http://" + "epg.one/" + "epg.xml.gz"
+FOREIGN_SUFFIXES = (
+    " de", " pl", " tr", " uk", " us", " it", " fr", " ro", " il", " es", " pt", " br",
+    " se", " no", " dk", " fi", " nl", " cz", " hr", " rs", " bg", " gr", " ae", " qa",
+    " in", " kr", " jp", " cn", " ar", " mx", " au", " ca", " ee", " lv", " lt", " ge", " am", " az", " uz", " tj", " kz", " kg"
+)
+
+def load_custom_lines():
+    urls = list(DEFAULT_URLS)
+    if os.path.exists(CHANNELS_FILE):
+        with open(CHANNELS_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("http"):
+                    urls.append(line)
+                else:
+                    clean_name = line.lstrip('@').split('/')[0].strip()
+                    if clean_name:
+                        urls.append(TG_BASE + clean_name)
+    return list(dict.fromkeys(urls))
+
+def is_foreign_channel(title, orig_group):
+    t_low = title.lower().strip()
+    g_low = orig_group.lower().strip()
+
+    if t_low.endswith(FOREIGN_SUFFIXES):
+        return True
+
+    foreign_groups = ["турция", "индия", "румыния", "польша", "германия", "франция", "италия", "испания", "сша", "канада", "бразилия", "арабские", "армения", "грузия", "азербайджан", "узбекистан", "таджикистан", "литва", "латвия", "эстония", "чехия", "хорватия", "швеция", "норвегия", "дания", "финляндия", "нидерланды", "египет", "оаэ", "израиль", "киргизия", "казахстан", "молдавия", "беларусь"]
+    if any(fg in g_low for fg in foreign_groups):
+        return True
+
+    has_cyrillic = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', title))
+    known_latin = ["discovery", "national geographic", "nat geo", "animal planet", "history", "viju", "tv1000", "amedia", "fox", "fx", "hollywood", "paramount", "bcu", "cineman", "yosso", "liberty", "fresh", "magic", "brazzers", "hustler", "penthouse", "dorcel", "playboy", "redlight", "babes", "vivid", "private", "xxl", "ictv", "2+2", "1+1"]
+    if not has_cyrillic and not any(kl in t_low for kl in known_latin):
+        return True
+
+    return False
+
+def classify_channel(title, orig_group):
+    if is_foreign_channel(title, orig_group):
+        return None
+
+    g_low = orig_group.lower()
+    t_low = title.lower()
+
+    for cat_name, keywords in GROUP_KEYWORDS:
+        if any(kw in g_low for kw in keywords):
+            return cat_name
+    for cat_name, keywords in GROUP_KEYWORDS:
+        if any(kw in t_low for kw in keywords):
+            return cat_name
+    return None
 
 def clean_base_name(title):
     name = re.sub(r'\b(fhd|hd|uhd|4k|sd|ua|ru|orig|50)\b', '', title, flags=re.IGNORECASE)
@@ -58,12 +113,9 @@ def clean_base_name(title):
 
 def quality_rank(title):
     t = title.lower()
-    if "4k" in t or "uhd" in t:
-        return 1
-    if "fhd" in t:
-        return 2
-    if "hd" in t:
-        return 3
+    if "4k" in t or "uhd" in t: return 1
+    if "fhd" in t: return 2
+    if "hd" in t: return 3
     return 4
 
 def priority_rank(title):
@@ -73,8 +125,8 @@ def priority_rank(title):
             return i
     return 999
 
-def parse_m3u_text(text):
-    best_channels = {}
+def extract_from_m3u(text):
+    extracted = []
     lines = [line.strip() for line in text.splitlines() if line.strip()]
 
     for i in range(len(lines)):
@@ -86,76 +138,115 @@ def parse_m3u_text(text):
                     stream_url = lines[j]
                     break
 
-            if not stream_url or stream_url.endswith(".mp4"):
+            if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
                 continue
 
             grp_match = re.search(r'group-title="([^"]*)"', extinf)
             orig_group = grp_match.group(1) if grp_match else ""
-
-            if orig_group not in ALLOWED_GROUPS:
-                continue
-
-            new_group = ALLOWED_GROUPS[orig_group]
             title = extinf.split(",")[-1].strip()
             title_lower = title.lower()
 
-            if any(kw in title_lower for kw in SKIP_KEYWORDS):
+            if len(title) < 2 or any(kw in title_lower for kw in SKIP_KEYWORDS):
                 continue
 
-            clean_extinf = re.sub(r'group-title="[^"]*"', f'group-title="{new_group}"', extinf)
-            base_name = f"{new_group}_{clean_base_name(title)}"
-            q_rank = quality_rank(title)
+            category = classify_channel(title, orig_group)
+            if not category:
+                continue
 
-            if base_name not in best_channels or q_rank < best_channels[base_name]["q_rank"]:
-                best_channels[base_name] = {
-                    "title": title,
-                    "extinf": clean_extinf,
-                    "url": stream_url,
-                    "group": new_group,
-                    "q_rank": q_rank
-                }
+            if 'group-title="' in extinf:
+                clean_extinf = re.sub(r'group-title="[^"]*"', f'group-title="{category}"', extinf)
+            else:
+                clean_extinf = extinf.replace("#EXTINF:-1", f'#EXTINF:-1 group-title="{category}"', 1)
 
-    return list(best_channels.values())
+            extracted.append({
+                "title": title,
+                "extinf": clean_extinf,
+                "url": stream_url,
+                "group": category,
+                "q_rank": quality_rank(title)
+            })
+    return extracted
 
-async def fetch_telegram_playlists(session):
-    found_texts = []
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+async def discover_github_repos(session):
+    m3u_links = []
+    headers = {
+        "Accept": "application/vnd.github.v3+json",
+        "User-Agent": "IPTV-Auto-Collector"
+    }
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"token {token}"
 
-    for tg_url in TG_CHANNELS:
+    queries = ["iptv m3u", "iptv ru", "iptv ua"]
+    for q in queries:
         try:
-            print(f"Проверяем Telegram-канал: {tg_url}...")
-            async with session.get(tg_url, headers=headers, timeout=15) as resp:
+            params = {"q": q, "sort": "updated", "order": "desc", "per_page": 10}
+            async with session.get(GH_API + "search/repositories", headers=headers, params=params, timeout=10) as resp:
                 if resp.status != 200:
                     continue
-                html = await resp.text(errors="ignore")
+                data = await resp.json()
+                for repo in data.get("items", []):
+                    full_name = repo.get("full_name")
+                    if not full_name:
+                        continue
+                    contents_url = f"{GH_API}repos/{full_name}/contents/"
+                    async with session.get(contents_url, headers=headers, timeout=8) as c_resp:
+                        if c_resp.status == 200:
+                            files = await c_resp.json()
+                            if isinstance(files, list):
+                                for f in files:
+                                    fname = f.get("name", "").lower()
+                                    if fname.endswith((".m3u", ".m3u8")) and f.get("download_url"):
+                                        m3u_links.append(f["download_url"])
+        except Exception:
+            pass
+    return list(dict.fromkeys(m3u_links))
 
-                # Ищем прямые ссылки на скачивание прикрепленных документов из Telegram CDN и ссылки на .m3u/.m3u8
-                doc_links = re.findall(r'href="(https://[^"]+\.m3u8?[^"]*)"', html)
-                cdn_links = re.findall(r'href="(https://cdn\d*\.telesco\.pe/file/[^"]+)"', html)
+async def fetch_from_url_or_site(session, url, headers):
+    texts = []
+    try:
+        async with session.get(url, headers=headers, timeout=12) as resp:
+            if resp.status != 200:
+                return texts
+            body = await resp.text(errors="ignore")
 
-                # Берем последние 5 свежих ссылок из канала (внизу страницы самые новые посты)
-                all_links = list(dict.fromkeys(doc_links + cdn_links))[-5:]
+            # 1. Если по ссылке сразу лежит готовый плейлист M3U
+            if "#EXTINF:" in body:
+                print(f"[Плейлист] Скачан: {url[:60]}...")
+                texts.append(body)
+                return texts
 
-                for link in reversed(all_links):
-                    try:
-                        async with session.get(link, headers=headers, timeout=15) as file_resp:
-                            if file_resp.status == 200:
-                                content = await file_resp.text(errors="ignore")
-                                if "#EXTM3U" in content and "#EXTINF:" in content:
-                                    print(f"  -> Найден свежий плейлист ({len(content)} байт)!")
-                                    found_texts.append(content)
-                    except Exception:
-                        pass
-        except Exception as e:
-            print(f"Ошибка при чтении {tg_url}: {e}")
+            # 2. Если это веб-сайт или страница агрегатора — ищем внутри HTML ссылки на .m3u / .m3u8
+            found_links = re.findall(r'["\'](https?://[^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
+            rel_links = re.findall(r'href=["\']([^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
+            cdn_links = re.findall(r'href=["\'](https://cdn\d*\.telesco\.pe/file/[^"\']+)["\']', body)
 
-    return found_texts
+            combined = []
+            for link in found_links + cdn_links:
+                combined.append(link)
+            for rel in rel_links:
+                combined.append(urljoin(str(resp.url), rel))
 
-async def check_stream(session, semaphore, ch):
+            unique_sublinks = list(dict.fromkeys(combined))[-6:]
+            for sub in unique_sublinks:
+                try:
+                    async with session.get(sub, headers=headers, timeout=10) as sub_resp:
+                        if sub_resp.status == 200:
+                            sub_body = await sub_resp.text(errors="ignore")
+                            if "#EXTINF:" in sub_body:
+                                print(f"[Сайт/Агрегатор] Найден лист: {sub[:60]}...")
+                                texts.append(sub_body)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return texts
+
+async def verify_stream(session, semaphore, ch):
     async with semaphore:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
         try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-            async with session.get(ch["url"], headers=headers, timeout=2) as resp:
+            async with session.get(ch["url"], headers=headers, timeout=3) as resp:
                 if resp.status == 200:
                     content = await resp.text(errors="ignore")
                     if "#EXTM3U" in content or "#EXT-X-" in content:
@@ -165,63 +256,65 @@ async def check_stream(session, semaphore, ch):
     return None
 
 async def main():
-    async with aiohttp.ClientSession() as session:
-        # 1. Пытаемся скачать свежие плейлисты из открытых Telegram-каналов
-        tg_texts = await fetch_telegram_playlists(session)
+    custom_urls = load_custom_lines()
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-        # 2. Добавляем ваш локальный файл из репозитория в качестве резервного источника
+    async with aiohttp.ClientSession() as session:
+        print("Ищем свежие репозитории на GitHub...")
+        gh_urls = await discover_github_repos(session)
+        print(f"Найдено файлов в репозиториях GitHub: {len(gh_urls)}")
+
+        all_target_urls = list(dict.fromkeys(custom_urls + gh_urls))
+        print(f"Всего источников для сканирования (сайты + ссылки): {len(all_target_urls)}")
+
+        all_texts = []
+        for url in all_target_urls:
+            res = await fetch_from_url_or_site(session, url, headers)
+            all_texts.extend(res)
+
+        # Подхватываем локальные файлы, если они есть в папке
         for ext in ("*.m3u", "*.m3u8"):
             for f in glob.glob(ext):
                 if os.path.basename(f).lower() != OUTPUT_FILE.lower():
                     with open(f, "r", encoding="utf-8", errors="ignore") as file:
-                        tg_texts.append(file.read())
+                        all_texts.append(file.read())
 
-        if not tg_texts:
-            print("Не найдено ни одного исходного плейлиста.")
-            return
+        raw_candidates = []
+        for text in all_texts:
+            raw_candidates.extend(extract_from_m3u(text))
 
-        # Перебираем найденные листы от самого свежего к старому и ищем рабочий ключ
-        selected_channels = []
-        for idx, text in enumerate(tg_texts, 1):
-            candidates = parse_m3u_text(text)
-            if not candidates:
-                continue
+        unique_by_url = list({ch["url"]: ch for ch in raw_candidates}.values())
+        print(f"Отобрано кандидатов по 5 категориям: {len(unique_by_url)}. Проверяем работоспособность...")
 
-            print(f"Проверяем лист #{idx} ({len(candidates)} каналов после фильтра)...")
-            test_tasks = [check_stream(session, asyncio.Semaphore(5), ch) for ch in candidates[:5]]
-            test_res = await asyncio.gather(*test_tasks)
-            alive_sample = sum(1 for r in test_res if r is not None)
+        semaphore = asyncio.Semaphore(CONCURRENCY)
+        tasks = [verify_stream(session, semaphore, ch) for ch in unique_by_url]
+        checked = await asyncio.gather(*tasks)
 
-            if alive_sample > 0:
-                print(f"  -> Лист #{idx} рабочий! Фильтруем мертвые каналы...")
-                semaphore = asyncio.Semaphore(CONCURRENCY)
-                tasks = [check_stream(session, semaphore, ch) for ch in candidates]
-                checked = await asyncio.gather(*tasks)
-                selected_channels = [ch for ch in checked if ch is not None]
-                break
-            elif not selected_channels:
-                # Если ни один лист не ответил с IP GitHub, запоминаем первый подходящий как запасной
-                selected_channels = candidates
+        alive = [ch for ch in checked if ch is not None]
+        print(f"Рабочих каналов подтверждено: {len(alive)}")
 
-        if not selected_channels:
-            print("Подходящих каналов не найдено.")
-            return
+        best_channels = {}
+        for ch in alive:
+            base_name = f"{ch['group']}_{clean_base_name(ch['title'])}"
+            if base_name not in best_channels or ch["q_rank"] < best_channels[base_name]["q_rank"]:
+                best_channels[base_name] = ch
 
-        selected_channels.sort(key=lambda x: (
+        final_list = list(best_channels.values())
+        final_list.sort(key=lambda x: (
             GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER else 99,
             priority_rank(x["title"]),
             x["title"].lower()
         ))
 
         m3u_lines = [f'#EXTM3U x-tvg-url="{EPG_URL}"']
-        for ch in selected_channels:
+        for ch in final_list:
             m3u_lines.append(ch["extinf"])
             m3u_lines.append(ch["url"])
 
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! В playlist.m3u сохранено {len(selected_channels)} каналов.")
+        print(f"Готово! В playlist.m3u сохранено {len(final_list)} уникальных рабочих каналов.")
 
 if __name__ == "__main__":
     asyncio.run(main())
