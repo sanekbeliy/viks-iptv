@@ -3,8 +3,8 @@ from playwright.async_api import async_playwright
 
 BASE_URL = "https://viks.tv"
 OUTPUT_FILE = "playlist.m3u"
+CONCURRENCY = 5
 
-# Категории в том порядке, в котором они будут проверяться
 CATEGORIES = [
     ("Популярные", "https://viks.tv"),
     ("Фильмы и сериалы", "https://viks.tv"),
@@ -21,7 +21,7 @@ CATEGORIES = [
 
 async def extract_channels_from_page(page, url, group_name):
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         return await page.evaluate("""(groupName) => {
             const items = [];
             const links = document.querySelectorAll('a[href*=".html"]');
@@ -35,9 +35,44 @@ async def extract_channels_from_page(page, url, group_name):
             });
             return items;
         }""", group_name)
-    except Exception as e:
-        print(f"Не удалось загрузить категорию {group_name}: {e}")
+    except Exception:
         return []
+
+async def check_channel(context, semaphore, ch, idx, total):
+    async with semaphore:
+        page = await context.new_page()
+        stream_url = None
+
+        async def handle_request(request):
+            nonlocal stream_url
+            if ".m3u8" in request.url and not stream_url:
+                stream_url = request.url
+
+        page.on("request", handle_request)
+
+        try:
+            await page.goto(ch["url"], wait_until="domcontentloaded", timeout=15000)
+            for _ in range(8):
+                if stream_url:
+                    break
+                await asyncio.sleep(0.5)
+
+            if not stream_url:
+                for frame in page.frames:
+                    try:
+                        await frame.click("body", timeout=800)
+                    except Exception:
+                        pass
+                await asyncio.sleep(2)
+        except Exception:
+            pass
+        finally:
+            page.remove_listener("request", handle_request)
+            await page.close()
+
+        status = "OK" if stream_url else "Нет потока"
+        print(f"[{idx}/{total}] {ch['title']} -> {status}")
+        return ch, stream_url
 
 async def main():
     async with async_playwright() as p:
@@ -48,67 +83,38 @@ async def main():
         page = await context.new_page()
 
         channels_map = {}
-
-        print("Собираем каналы по категориям...")
+        print("Собираем список каналов...")
         for group_name, cat_url in CATEGORIES:
             found = await extract_channels_from_page(page, cat_url, group_name)
-            print(f"  Категория '{group_name}': найдено {len(found)} шт.")
             for item in found:
                 if item["url"] not in channels_map:
                     channels_map[item["url"]] = item
 
+        await page.close()
+
         channels = list(channels_map.values())
-        print(f"Всего уникальных каналов: {len(channels)}")
+        print(f"Всего каналов для проверки: {len(channels)}")
 
-      m3u_lines = ['#EXTM3U url-tvg="http://epg.one"']
+        semaphore = asyncio.Semaphore(CONCURRENCY)
+        tasks = [
+            check_channel(context, semaphore, ch, idx, len(channels))
+            for idx, ch in enumerate(channels, 1)
+        ]
+        results = await asyncio.gather(*tasks)
 
+        await browser.close()
 
-        for idx, ch in enumerate(channels, 1):
-            stream_url = None
-
-            async def handle_request(request):
-                nonlocal stream_url
-                if ".m3u8" in request.url and not stream_url:
-                    stream_url = request.url
-
-            page.on("request", handle_request)
-
-            try:
-                print(f"[{idx}/{len(channels)}] ({ch['group']}) {ch['title']}...")
-                await page.goto(ch["url"], wait_until="domcontentloaded", timeout=20000)
-
-                for _ in range(10):
-                    if stream_url:
-                        break
-                    await asyncio.sleep(0.5)
-
-                if not stream_url:
-                    for frame in page.frames:
-                        try:
-                            await frame.click("body", timeout=1000)
-                        except:
-                            pass
-                    await asyncio.sleep(3)
-
-            except Exception as e:
-                print(f"  Ошибка: {e}")
-            finally:
-                page.remove_listener("request", handle_request)
-
+        m3u_lines = ['#EXTM3U url-tvg="http://epg.one"']
+        for ch, stream_url in results:
             if stream_url:
-                print(f"  -> Поток найден!")
                 m3u_lines.append(f'#EXTINF:-1 group-title="{ch["group"]}" tvg-logo="{ch["logo"]}",{ch["title"]}')
                 m3u_lines.append(f'#EXTVLCOPT:http-referrer={BASE_URL}')
                 m3u_lines.append(stream_url)
-            else:
-                print(f"  -> Поток не найден.")
-
-        await browser.close()
 
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! Сохранено в {OUTPUT_FILE}")
+        print(f"Готово! Собрано каналов: {len(m3u_lines) // 3}")
 
 if __name__ == "__main__":
     asyncio.run(main())
