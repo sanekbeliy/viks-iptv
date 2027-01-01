@@ -9,17 +9,9 @@ OUTPUT_FILE = "playlist.m3u"
 CHANNELS_FILE = "channels.txt"
 CONCURRENCY = 20
 MAX_MIRRORS = 3
+MAX_LINKS_PER_SITE = 60  # Сколько плейлистов забирать с одного сайта
 
-GH_RAW = "https://" + "raw.githubusercontent." + "com/"
 TG_BASE = "https://" + "t.me/s/"
-
-DEFAULT_URLS = [
-    GH_RAW + "SmartTVNews/iptv/master/playlist.m3u",
-    GH_RAW + "Dimonchik24/IPTV/main/playlist.m3u",
-    GH_RAW + "spr24/iptv/main/playlist.m3u",
-    GH_RAW + "Free-TV/IPTV/master/playlists/playlist_ukraine.m3u8",
-]
-
 EPG_URL = "http://" + "epg.one/" + "epg.xml.gz"
 
 GROUP_ORDER = [
@@ -32,9 +24,9 @@ GROUP_ORDER = [
 
 GROUP_KEYWORDS = [
     ("Украинские", ["украина", "українські", "1+1", "ictv", "стб", "новий", "інтер", "тет", "2+2", "суспільне", "перший", "бігуді", "плюсплюс", "піксель", "мега", "нтн", "к1", "к2", "еспресо", "прямий", "уніан", "сонце"]),
-    ("Кинозалы", ["кинозал", "bcu", "cineman", "yosso", "liberty", "fresh", "magic", "eye ", "mm ", "vf ", "pg ", "box ", "strahtv", "tviksel", "зал "]),
+    ("Кинозалы", ["кинозал", "bcu", "cineman", "yosso", "liberty", "fresh", "magic", "eye ", "mm ", "vf ", "pg ", "box ", "strahtv", "tviksel", "зал ", "antenna", "кадр", "сити эдем", "kinowalk"]),
     ("Фильмовые", ["кино", "фильм", "фільм", "сериал", "серіал", "viju", "tv1000", "amedia", "fox", "fx", "hollywood", "paramount", "дом кино", "иллюзион", "нст", "страшное", "комедия", "боевик", "драма", "ужас", "kion", "кион", "start", "дорама", "индийское", "мосфильм"]),
-    ("Познавательные", ["познавательн", "discovery", "дискавери", "national geographic", "nat geo", "history", "история", "animal", "планета", "наука", "техно", "travel", "приключения", "доктор", "еда", "кухня", "бобер", "бобёр", "galaxy", "365", "дикий", "охота", "рыбалка", "рыболов", "загород", "усадьба", "авто", "драйв", "зоо", "животных"]),
+    ("Познавательные", ["познавательн", "discovery", "дискавери", "national geographic", "nat geo", "history", "история", "animal", "планета", "наука", "техно", "travel", "приключения", "доктор", "еда", "кухня", "бобер", "бобёр", "galaxy", "365", "дикий", "охота", "рыбалка", "рыболов", "загород", "усадьба", "авто", "драйв", "зоо", "животных", "тайна", "вдох", "факты"]),
     ("Взрослые", ["взросл", "18+", "xxx", "эротик", "brazzers", "hustler", "penthouse", "dorcel", "playboy", "русская ночь", "redlight", "babes", "vivid", "private", "xxl"]),
 ]
 
@@ -48,8 +40,13 @@ TOP_CHANNELS = [
 SKIP_KEYWORDS = [
     "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8",
     "(омск)", "(томск)", "(липецк)", "(тамбов)", "(элиста)", "(алтай)", "(владивосток)", "(иркутск)",
-    "orig", " 50", "ещё больше листов", "community_content"
+    "orig", " 50", "ещё больше листов", "community_content", "(vpn)"
 ]
+
+GEO_BLOCKED_DOMAINS = (
+    "stb.md", "mkpnet.ru", "cdntv.online", "hls.tv", "bolshoe.tv",
+    "ttk.mx", "ngenix.net", "thestream.cyou", "televizor-24-tochka.ru", "kinowalk.hopto.org"
+)
 
 FOREIGN_MARKERS = [
     " de", " pl", " tr", " uk", " us", " it", " fr", " ro", " il", " es", " pt", " br",
@@ -58,14 +55,13 @@ FOREIGN_MARKERS = [
     " am", " az", " uz", " tj", " kz", " kg", "(de)", "(pl)", "(tr)", "(uk)", "(us)", "(it)", "(fr)", "(ro)", "(il)", "(es)"
 ]
 
-# Признаки заглушек И зашифрованных DRM-потоков, которые не показывают без ключа
 STUB_AND_DRM_MARKERS = [
     "stub", "/token.ts", "blocked", "ban.", "error", "expired", "no_stream", "dummy", "zaglushka",
     "sample-aes", "widevine", "playready", "skd://", "urn:uuid"
 ]
 
 def load_custom_lines():
-    urls = list(DEFAULT_URLS)
+    urls = []
     if os.path.exists(CHANNELS_FILE):
         with open(CHANNELS_FILE, "r", encoding="utf-8", errors="ignore") as f:
             for raw_line in f:
@@ -151,7 +147,11 @@ def extract_from_m3u(text):
                 elif lines[j].startswith("#EXTINF:"):
                     break
 
-            if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
+            if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url or ":6878/ace/" in stream_url:
+                continue
+
+            dom = urlparse(stream_url.split("|")[0]).netloc.lower()
+            if any(bad in dom for bad in GEO_BLOCKED_DOMAINS):
                 continue
 
             grp_match = re.search(r'group-title="([^"]*)"', extinf)
@@ -176,50 +176,77 @@ def extract_from_m3u(text):
                 "extinf": clean_extinf,
                 "vlc_opts": vlc_opts,
                 "url": stream_url,
-                "domain": urlparse(stream_url.split("|")[0]).netloc.lower(),
+                "domain": dom,
                 "group": category,
                 "q_rank": quality_rank(title)
             })
     return extracted
 
+async def download_if_playlist(session, sem, link, headers):
+    async with sem:
+        clean_link = link.replace("&amp;", "&").strip()
+        try:
+            async with session.get(clean_link, headers=headers, timeout=10) as resp:
+                if resp.status == 200:
+                    body = await resp.text(errors="ignore")
+                    if "#EXTINF:" in body:
+                        return clean_link, body
+        except Exception:
+            pass
+    return None
+
 async def fetch_from_url_or_site(session, url, headers):
     texts = []
     try:
-        async with session.get(url, headers=headers, timeout=12) as resp:
+        async with session.get(url, headers=headers, timeout=15) as resp:
             if resp.status != 200:
+                print(f"[Ошибка {resp.status}] Не удалось открыть {url}")
                 return texts
             body = await resp.text(errors="ignore")
 
+            # Если это сам файл плейлиста
             if "#EXTINF:" in body:
+                print(f"[Плейлист] Скачан напрямую: {url[:65]}")
                 texts.append(body)
                 return texts
 
-            found_links = re.findall(r'["\'](https?://[^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
-            rel_links = re.findall(r'href=["\']([^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
+            # 1. Ищем любые явные ссылки на .m3u / .m3u8 / .txt в тексте и тегах
+            direct_files = re.findall(r'(https?://[^\s"\'<>]+\.(?:m3u8?|txt)(?:\?[^\s"\'<>]*)?)', body, flags=re.IGNORECASE)
+            # 2. Ищем все ссылки href="..." на странице, которые похожи на плейлисты или скачивание
+            hrefs = re.findall(r'href=["\']([^"\'\s<>]+)["\']', body, flags=re.IGNORECASE)
             cdn_links = re.findall(r'href=["\'](https://cdn\d*\.telesco\.pe/file/[^"\']+)["\']', body)
 
-            combined = []
-            for link in found_links + cdn_links:
-                combined.append(link)
-            for rel in rel_links:
-                combined.append(urljoin(str(resp.url), rel))
+            candidates = list(direct_files) + list(cdn_links)
+            ignore_ext = (".jpg", ".jpeg", ".png", ".gif", ".svg", ".css", ".js", ".ico", ".webp", ".mp4", ".avi", ".mkv", ".pdf")
+            playlist_hints = ("m3u", "iptv", "playlist", "list", "download", "raw", "get", "tv", "free", "pl")
 
-            unique_sublinks = list(dict.fromkeys(combined))[-5:]
-            for sub in unique_sublinks:
-                try:
-                    async with session.get(sub, headers=headers, timeout=10) as sub_resp:
-                        if sub_resp.status == 200:
-                            sub_body = await sub_resp.text(errors="ignore")
-                            if "#EXTINF:" in sub_body:
-                                texts.append(sub_body)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+            for h in hrefs:
+                full_url = urljoin(str(resp.url), h)
+                low_url = full_url.lower()
+                if not low_url.startswith("http") or low_url.endswith(ignore_ext):
+                    continue
+                if any(hint in low_url for hint in playlist_hints):
+                    candidates.append(full_url)
+
+            unique_links = list(dict.fromkeys(candidates))[:MAX_LINKS_PER_SITE]
+            print(f"[Сайт] {url[:50]} -> найдено {len(unique_links)} ссылок-кандидатов, проверяем...")
+
+            sem = asyncio.Semaphore(15)
+            results = await asyncio.gather(*(download_if_playlist(session, sem, link, headers) for link in unique_links))
+
+            found_count = 0
+            for item in results:
+                if item:
+                    _, content = item
+                    texts.append(content)
+                    found_count += 1
+            print(f"  -> С этого сайта успешно забрано плейлистов: {found_count} шт.")
+    except Exception as e:
+        print(f"[Ошибка] {url}: {e}")
     return texts
 
 def build_headers_for_channel(ch):
-    headers = {"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     for opt in ch.get("vlc_opts", []):
         if "http-referrer=" in opt:
             headers["Referer"] = opt.split("http-referrer=", 1)[1].strip()
@@ -242,11 +269,9 @@ async def verify_real_stream(session, url, headers, depth=0):
                 return False
 
             content_low = content.lower()
-            # Отсеиваем заглушки и DRM-шифрованные потоки
             if any(marker in content_low for marker in STUB_AND_DRM_MARKERS):
                 return False
 
-            # Если есть шифрование AES-128, проверяем, доступен ли сам файл ключа
             key_match = re.search(r'#EXT-X-KEY:METHOD=AES-128,URI="([^"]+)"', content, flags=re.IGNORECASE)
             if key_match:
                 key_url = urljoin(str(resp.url), key_match.group(1))
@@ -278,6 +303,7 @@ async def main():
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     async with aiohttp.ClientSession() as session:
+        print(f"Сканируем ваши источники ({len(all_target_urls)} шт.)...")
         all_texts = []
         for url in all_target_urls:
             res = await fetch_from_url_or_site(session, url, headers)
@@ -294,7 +320,7 @@ async def main():
             raw_candidates.extend(extract_from_m3u(text))
 
         unique_candidates = list({ch["url"]: ch for ch in raw_candidates}.values())
-        print(f"Проверяем {len(unique_candidates)} каналов (включая .ru, без DRM и заглушек)...")
+        print(f"Отобрано уникальных каналов без геоблока: {len(unique_candidates)}. Проверяем видеопотоки...")
 
         sem = asyncio.Semaphore(CONCURRENCY)
 
@@ -305,7 +331,7 @@ async def main():
 
         res = await asyncio.gather(*(check_one(c) for c in unique_candidates))
         alive_channels = [c for c in res if c is not None]
-        print(f"Реально показывающих каналов без шифрования и заглушек: {len(alive_channels)}")
+        print(f"Живых каналов подтверждено: {len(alive_channels)}")
 
         grouped_channels = {}
         for ch in alive_channels:
@@ -354,7 +380,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! Сохранено {len(final_list)} живых каналов.")
+        print(f"Готово! В playlist.m3u сохранено {len(final_list)} рабочих каналов.")
 
 if __name__ == "__main__":
     asyncio.run(main())
