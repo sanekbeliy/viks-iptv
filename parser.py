@@ -76,7 +76,7 @@ def load_custom_lines():
 
 def is_blocked_domain(url):
     try:
-        host = urlparse(url).netloc.lower().split(":")[0]
+        host = urlparse(url.split("|")[0]).netloc.lower().split(":")[0]
         if host.endswith((".ru", ".su", ".by", ".xn--p1ai")):
             return True
     except Exception:
@@ -143,9 +143,16 @@ def extract_from_m3u(text):
         if lines[i].startswith("#EXTINF:"):
             extinf = lines[i]
             stream_url = ""
-            for j in range(i + 1, min(i + 4, len(lines))):
-                if lines[j].startswith("http"):
+            vlc_opts = []
+
+            # Собираем все теги #EXTVLCOPT / #EXTHTTP между #EXTINF и ссылкой http
+            for j in range(i + 1, min(i + 6, len(lines))):
+                if lines[j].startswith(("#EXTVLCOPT:", "#EXTHTTP:")):
+                    vlc_opts.append(lines[j])
+                elif lines[j].startswith("http"):
                     stream_url = lines[j]
+                    break
+                elif lines[j].startswith("#EXTINF:"):
                     break
 
             if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
@@ -174,8 +181,9 @@ def extract_from_m3u(text):
             extracted.append({
                 "title": title,
                 "extinf": clean_extinf,
+                "vlc_opts": vlc_opts,
                 "url": stream_url,
-                "domain": urlparse(stream_url).netloc.lower(),
+                "domain": urlparse(stream_url.split("|")[0]).netloc.lower(),
                 "group": category,
                 "q_rank": quality_rank(title)
             })
@@ -217,13 +225,23 @@ async def fetch_from_url_or_site(session, url, headers):
         pass
     return texts
 
-async def deep_verify_video(session, url, depth=0):
-    """Проверяет не только сам .m3u8, но и скачивание реального видеокуска (.ts)"""
+def build_headers_for_channel(ch):
+    headers = {"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"}
+    for opt in ch.get("vlc_opts", []):
+        if "http-referrer=" in opt:
+            headers["Referer"] = opt.split("http-referrer=", 1)[1].strip()
+        elif "http-user-agent=" in opt:
+            headers["User-Agent"] = opt.split("http-user-agent=", 1)[1].strip()
+    if "|Referer=" in ch["url"]:
+        headers["Referer"] = ch["url"].split("|Referer=", 1)[1].split("&")[0].strip()
+    return headers
+
+async def deep_verify_video(session, url, headers, depth=0):
     if depth > 2:
         return False
-    headers = {"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"}
+    clean_url = url.split("|")[0]
     try:
-        async with session.get(url, headers=headers, timeout=5) as resp:
+        async with session.get(clean_url, headers=headers, timeout=5) as resp:
             if resp.status != 200:
                 return False
             content = await resp.text(errors="ignore")
@@ -236,9 +254,8 @@ async def deep_verify_video(session, url, depth=0):
 
             next_url = urljoin(str(resp.url), sub_urls[0])
             if ".m3u8" in next_url.lower():
-                return await deep_verify_video(session, next_url, depth + 1)
+                return await deep_verify_video(session, next_url, headers, depth + 1)
 
-            # Пробуем скачать первые 512 байт видеосегмента
             async with session.get(next_url, headers=headers, timeout=4) as seg_resp:
                 if seg_resp.status == 200:
                     data = await seg_resp.content.read(512)
@@ -248,7 +265,6 @@ async def deep_verify_video(session, url, depth=0):
     return False
 
 def is_token_playlist(channels):
-    """Определяет, сидят ли все каналы листа на одном общем платном ключе/сервере"""
     if len(channels) < 10:
         return False
     domains = {ch["domain"] for ch in channels[:15]}
@@ -279,15 +295,13 @@ async def main():
                 continue
 
             if is_token_playlist(parsed):
-                # Для платных/утекших листов проверяем только 1 канал (видеокусок), чтобы не забанить ключ
                 sample = parsed[len(parsed) // 2]
-                if await deep_verify_video(session, sample["url"]):
+                if await deep_verify_video(session, sample["url"], build_headers_for_channel(sample)):
                     print(f"Лист #{idx} (ключевой): видеопоток ЖИВОЙ (+{len(parsed)} каналов)")
                     alive_channels.extend(parsed)
                 else:
                     print(f"Лист #{idx} (ключевой): ключ МЁРТВ или заблокирован")
             else:
-                # Открытые сборные листы отправляем на поштучную глубокую проверку
                 free_candidates.extend(parsed)
 
         if free_candidates:
@@ -297,7 +311,7 @@ async def main():
 
             async def check_one(ch):
                 async with sem:
-                    ok = await deep_verify_video(session, ch["url"])
+                    ok = await deep_verify_video(session, ch["url"], build_headers_for_channel(ch))
                     return ch if ok else None
 
             res = await asyncio.gather(*(check_one(c) for c in unique_free))
@@ -345,6 +359,8 @@ async def main():
         m3u_lines = [f'#EXTM3U x-tvg-url="{EPG_URL}"']
         for ch in final_list:
             m3u_lines.append(ch["extinf"])
+            for opt in ch.get("vlc_opts", []):
+                m3u_lines.append(opt)
             m3u_lines.append(ch["url"])
 
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
