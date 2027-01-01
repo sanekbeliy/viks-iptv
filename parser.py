@@ -3,17 +3,17 @@ import aiohttp
 import re
 import glob
 import os
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 OUTPUT_FILE = "playlist.m3u"
 CHANNELS_FILE = "channels.txt"
 CONCURRENCY = 15
+MAX_MIRRORS = 3  # Сколько разных зеркал сохранять на один канал
 
 GH_RAW = "https://" + "raw.githubusercontent." + "com/"
 GH_API = "https://" + "api.github." + "com/"
 TG_BASE = "https://" + "t.me/s/"
 
-# Базовые открытые источники
 DEFAULT_URLS = [
     GH_RAW + "SmartTVNews/iptv/master/playlist.m3u",
     GH_RAW + "Dimonchik24/IPTV/main/playlist.m3u",
@@ -73,6 +73,15 @@ def load_custom_lines():
                     if clean_name:
                         urls.append(TG_BASE + clean_name)
     return list(dict.fromkeys(urls))
+
+def is_blocked_domain(url):
+    try:
+        host = urlparse(url).netloc.lower().split(":")[0]
+        if host.endswith((".ru", ".su", ".by")):
+            return True
+    except Exception:
+        pass
+    return False
 
 def is_foreign_channel(title, orig_group):
     t_low = title.lower().strip()
@@ -141,6 +150,10 @@ def extract_from_m3u(text):
             if not stream_url or stream_url.endswith(".mp4") or ".mpd" in stream_url:
                 continue
 
+            # Сразу отбрасываем заблокированные домены (.ru, .su, .by)
+            if is_blocked_domain(stream_url):
+                continue
+
             grp_match = re.search(r'group-title="([^"]*)"', extinf)
             orig_group = grp_match.group(1) if grp_match else ""
             title = extinf.split(",")[-1].strip()
@@ -162,6 +175,7 @@ def extract_from_m3u(text):
                 "title": title,
                 "extinf": clean_extinf,
                 "url": stream_url,
+                "domain": urlparse(stream_url).netloc.lower(),
                 "group": category,
                 "q_rank": quality_rank(title)
             })
@@ -210,13 +224,11 @@ async def fetch_from_url_or_site(session, url, headers):
                 return texts
             body = await resp.text(errors="ignore")
 
-            # 1. Если по ссылке сразу лежит готовый плейлист M3U
             if "#EXTINF:" in body:
                 print(f"[Плейлист] Скачан: {url[:60]}...")
                 texts.append(body)
                 return texts
 
-            # 2. Если это веб-сайт или страница агрегатора — ищем внутри HTML ссылки на .m3u / .m3u8
             found_links = re.findall(r'["\'](https?://[^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
             rel_links = re.findall(r'href=["\']([^"\'\s<>]+\.m3u8?(?:\?[^"\'\s<>]*)?)["\']', body)
             cdn_links = re.findall(r'href=["\'](https://cdn\d*\.telesco\.pe/file/[^"\']+)["\']', body)
@@ -262,17 +274,13 @@ async def main():
     async with aiohttp.ClientSession() as session:
         print("Ищем свежие репозитории на GitHub...")
         gh_urls = await discover_github_repos(session)
-        print(f"Найдено файлов в репозиториях GitHub: {len(gh_urls)}")
-
         all_target_urls = list(dict.fromkeys(custom_urls + gh_urls))
-        print(f"Всего источников для сканирования (сайты + ссылки): {len(all_target_urls)}")
 
         all_texts = []
         for url in all_target_urls:
             res = await fetch_from_url_or_site(session, url, headers)
             all_texts.extend(res)
 
-        # Подхватываем локальные файлы, если они есть в папке
         for ext in ("*.m3u", "*.m3u8"):
             for f in glob.glob(ext):
                 if os.path.basename(f).lower() != OUTPUT_FILE.lower():
@@ -284,25 +292,55 @@ async def main():
             raw_candidates.extend(extract_from_m3u(text))
 
         unique_by_url = list({ch["url"]: ch for ch in raw_candidates}.values())
-        print(f"Отобрано кандидатов по 5 категориям: {len(unique_by_url)}. Проверяем работоспособность...")
+        print(f"Отобрано кандидатов (без .ru доменов): {len(unique_by_url)}. Проверяем потоки...")
 
         semaphore = asyncio.Semaphore(CONCURRENCY)
         tasks = [verify_stream(session, semaphore, ch) for ch in unique_by_url]
         checked = await asyncio.gather(*tasks)
 
         alive = [ch for ch in checked if ch is not None]
-        print(f"Рабочих каналов подтверждено: {len(alive)}")
+        print(f"Рабочих потоков подтверждено: {len(alive)}")
 
-        best_channels = {}
+        # Группируем по чистому названию канала и оставляем до 3 зеркал с разных серверов
+        grouped_channels = {}
         for ch in alive:
-            base_name = f"{ch['group']}_{clean_base_name(ch['title'])}"
-            if base_name not in best_channels or ch["q_rank"] < best_channels[base_name]["q_rank"]:
-                best_channels[base_name] = ch
+            base_key = f"{ch['group']}_{clean_base_name(ch['title'])}"
+            grouped_channels.setdefault(base_key, []).append(ch)
 
-        final_list = list(best_channels.values())
+        final_list = []
+        for base_key, variants in grouped_channels.items():
+            # Сортируем варианты канала по качеству (4K -> FHD -> HD -> SD)
+            variants.sort(key=lambda x: x["q_rank"])
+            
+            selected_mirrors = []
+            used_domains = set()
+            
+            # Сначала берем зеркала с разных серверов (доменов)
+            for v in variants:
+                if len(selected_mirrors) >= MAX_MIRRORS:
+                    break
+                if v["domain"] not in used_domains:
+                    selected_mirrors.append(v)
+                    used_domains.add(v["domain"])
+            
+            # Если серверов меньше 3, добираем оставшиеся рабочие ссылки до MAX_MIRRORS
+            for v in variants:
+                if len(selected_mirrors) >= MAX_MIRRORS:
+                    break
+                if v not in selected_mirrors:
+                    selected_mirrors.append(v)
+
+            # Подписываем зеркала [Зеркало 2], [Зеркало 3] для удобства в плеере
+            for idx, m in enumerate(selected_mirrors, 1):
+                if idx > 1:
+                    prefix, _, name_part = m["extinf"].partition(",")
+                    m["extinf"] = f"{prefix},{name_part.strip()} [Зеркало {idx}]"
+                final_list.append(m)
+
         final_list.sort(key=lambda x: (
             GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER else 99,
             priority_rank(x["title"]),
+            clean_base_name(x["title"]),
             x["title"].lower()
         ))
 
@@ -314,7 +352,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! В playlist.m3u сохранено {len(final_list)} уникальных рабочих каналов.")
+        print(f"Готово! В playlist.m3u сохранено {len(final_list)} каналов (включая резервные зеркала).")
 
 if __name__ == "__main__":
     asyncio.run(main())
