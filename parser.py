@@ -7,6 +7,7 @@ from urllib.parse import urljoin, urlparse
 
 OUTPUT_FILE = "playlist.m3u"
 CHANNELS_FILE = "channels.txt"
+CONCURRENCY = 20
 MAX_MIRRORS = 3
 
 GH_RAW = "https://" + "raw.githubusercontent." + "com/"
@@ -216,22 +217,42 @@ async def fetch_from_url_or_site(session, url, headers):
         pass
     return texts
 
-async def is_playlist_alive(session, channels):
-    """Проверяет ТОЛЬКО 1 канал из списка, чтобы не вызвать блокировку ключа за мультирум"""
-    if not channels:
+async def deep_verify_video(session, url, depth=0):
+    """Проверяет не только сам .m3u8, но и скачивание реального видеокуска (.ts)"""
+    if depth > 2:
         return False
-    # Берем канал из середины списка (первые каналы чаще всего под особой защитой)
-    sample = channels[len(channels) // 2]
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    headers = {"User-Agent": "VLC/3.0.18 LibVLC/3.0.18"}
     try:
-        async with session.get(sample["url"], headers=headers, timeout=4) as resp:
-            if resp.status == 200:
-                content = await resp.text(errors="ignore")
-                if "#EXTM3U" in content or "#EXT-X-" in content:
-                    return True
+        async with session.get(url, headers=headers, timeout=5) as resp:
+            if resp.status != 200:
+                return False
+            content = await resp.text(errors="ignore")
+            if "#EXTM3U" not in content:
+                return False
+
+            sub_urls = [line.strip() for line in content.splitlines() if line.strip() and not line.startswith("#")]
+            if not sub_urls:
+                return False
+
+            next_url = urljoin(str(resp.url), sub_urls[0])
+            if ".m3u8" in next_url.lower():
+                return await deep_verify_video(session, next_url, depth + 1)
+
+            # Пробуем скачать первые 512 байт видеосегмента
+            async with session.get(next_url, headers=headers, timeout=4) as seg_resp:
+                if seg_resp.status == 200:
+                    data = await seg_resp.content.read(512)
+                    return len(data) > 100
     except Exception:
-        pass
+        return False
     return False
+
+def is_token_playlist(channels):
+    """Определяет, сидят ли все каналы листа на одном общем платном ключе/сервере"""
+    if len(channels) < 10:
+        return False
+    domains = {ch["domain"] for ch in channels[:15]}
+    return len(domains) == 1
 
 async def main():
     all_target_urls = load_custom_lines()
@@ -250,17 +271,39 @@ async def main():
                         all_texts.append(file.read())
 
         alive_channels = []
+        free_candidates = []
+
         for idx, text in enumerate(all_texts, 1):
             parsed = extract_from_m3u(text)
             if not parsed:
                 continue
-            # Делаем всего 1 мягкий запрос на весь плейлист
-            if await is_playlist_alive(session, parsed):
-                print(f"Источник #{idx}: ключ ЖИВОЙ (+{len(parsed)} каналов)")
-                alive_channels.extend(parsed)
+
+            if is_token_playlist(parsed):
+                # Для платных/утекших листов проверяем только 1 канал (видеокусок), чтобы не забанить ключ
+                sample = parsed[len(parsed) // 2]
+                if await deep_verify_video(session, sample["url"]):
+                    print(f"Лист #{idx} (ключевой): видеопоток ЖИВОЙ (+{len(parsed)} каналов)")
+                    alive_channels.extend(parsed)
+                else:
+                    print(f"Лист #{idx} (ключевой): ключ МЁРТВ или заблокирован")
             else:
-                print(f"Источник #{idx}: ключ ЗАБЛОКИРОВАН или недоступен (пропущен)")
-            await asyncio.sleep(1)
+                # Открытые сборные листы отправляем на поштучную глубокую проверку
+                free_candidates.extend(parsed)
+
+        if free_candidates:
+            unique_free = list({ch["url"]: ch for ch in free_candidates}.values())
+            print(f"Глубокая проверка видеосегментов для {len(unique_free)} открытых каналов...")
+            sem = asyncio.Semaphore(CONCURRENCY)
+
+            async def check_one(ch):
+                async with sem:
+                    ok = await deep_verify_video(session, ch["url"])
+                    return ch if ok else None
+
+            res = await asyncio.gather(*(check_one(c) for c in unique_free))
+            working_free = [c for c in res if c is not None]
+            print(f"Прошли проверку видеокадра: {len(working_free)} каналов")
+            alive_channels.extend(working_free)
 
         grouped_channels = {}
         for ch in alive_channels:
@@ -307,7 +350,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! Сохранено {len(final_list)} каналов без риска блокировки.")
+        print(f"Готово! Сохранено {len(final_list)} реально показывающих каналов.")
 
 if __name__ == "__main__":
     asyncio.run(main())
