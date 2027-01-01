@@ -4,3 +4,7 @@ https://raw.githubusercontent.com/mellefresh13-tech/russian-iptv/refs/heads/main
 https://raw.githubusercontent.com/ivamakker/iptv-ru-am/refs/heads/main/iptv-ru-am.m3u
 https://raw.githubusercontent.com/IPTV-Repository/UA-RU/refs/heads/main/UA-RU.m3u
 https://t.me/Narodnyj_content
+https://iptv.org.ua/playlist-iptv/samoobnovlyaemye-pleylisty
+https://tva.in.ua/samoobnovlyaemyy-polnyy-full-playlist-iptv.html
+https://u4elsat.com/index.php?board=24.0
+https://sat.kharkiv.ua/plejlisty/1565-besplatnye-plejlisty-po-kategoriyam
