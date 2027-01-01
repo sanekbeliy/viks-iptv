@@ -7,12 +7,26 @@ import os
 OUTPUT_FILE = "playlist.m3u"
 CONCURRENCY = 50
 
+# Публичные Telegram-каналы с ежедневными свежими листами (веб-версия t.me/s/...)
+TG_BASE = "https://" + "t.me/s/"
+TG_CHANNELS = [
+    TG_BASE + "community_content",
+    TG_BASE + "iptv_playlists",
+    TG_BASE + "iptv_m3u_free",
+    TG_BASE + "free_iptv_2025",
+]
+
 ALLOWED_GROUPS = {
     "Украина | Українські": "Украинские",
+    "Украинские": "Украинские",
+    "Украина": "Украинские",
     "Кино": "Фильмовые",
+    "Фильмы": "Фильмовые",
+    "Фильмовые": "Фильмовые",
     "Кинозалы": "Кинозалы",
     "Познавательные": "Познавательные",
-    "Взрослые": "Взрослые"
+    "Взрослые": "Взрослые",
+    "18+": "Взрослые"
 }
 
 GROUP_ORDER = [
@@ -30,17 +44,13 @@ TOP_CHANNELS = [
     "brazzers", "hustler", "penthouse", "dorcel", "русская ночь"
 ]
 
-SKIP_KEYWORDS = ["+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "(омск)", "(томск)", "(липецк)", "(тамбов)", "(элиста)", "(алтай)", "(владивосток)", "(иркутск)", "orig", " 50"]
+SKIP_KEYWORDS = [
+    "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8",
+    "(омск)", "(томск)", "(липецк)", "(тамбов)", "(элиста)", "(алтай)", "(владивосток)", "(иркутск)",
+    "orig", " 50", "ещё больше листов", "community_content"
+]
 
 EPG_URL = "http://" + "epg.one/" + "epg.xml.gz"
-
-def find_input_file():
-    # Ищем любой .m3u или .m3u8 файл, кроме самого итогового playlist.m3u
-    for ext in ("*.m3u", "*.m3u8"):
-        for f in glob.glob(ext):
-            if os.path.basename(f).lower() != OUTPUT_FILE.lower():
-                return f
-    return None
 
 def clean_base_name(title):
     name = re.sub(r'\b(fhd|hd|uhd|4k|sd|ua|ru|orig|50)\b', '', title, flags=re.IGNORECASE)
@@ -63,10 +73,9 @@ def priority_rank(title):
             return i
     return 999
 
-def parse_source_file(filename):
+def parse_m3u_text(text):
     best_channels = {}
-    with open(filename, "r", encoding="utf-8", errors="ignore") as f:
-        lines = [line.strip() for line in f if line.strip()]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
 
     for i in range(len(lines)):
         if lines[i].startswith("#EXTINF:"):
@@ -77,7 +86,7 @@ def parse_source_file(filename):
                     stream_url = lines[j]
                     break
 
-            if not stream_url:
+            if not stream_url or stream_url.endswith(".mp4"):
                 continue
 
             grp_match = re.search(r'group-title="([^"]*)"', extinf)
@@ -108,6 +117,40 @@ def parse_source_file(filename):
 
     return list(best_channels.values())
 
+async def fetch_telegram_playlists(session):
+    found_texts = []
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+    for tg_url in TG_CHANNELS:
+        try:
+            print(f"Проверяем Telegram-канал: {tg_url}...")
+            async with session.get(tg_url, headers=headers, timeout=15) as resp:
+                if resp.status != 200:
+                    continue
+                html = await resp.text(errors="ignore")
+
+                # Ищем прямые ссылки на скачивание прикрепленных документов из Telegram CDN и ссылки на .m3u/.m3u8
+                doc_links = re.findall(r'href="(https://[^"]+\.m3u8?[^"]*)"', html)
+                cdn_links = re.findall(r'href="(https://cdn\d*\.telesco\.pe/file/[^"]+)"', html)
+
+                # Берем последние 5 свежих ссылок из канала (внизу страницы самые новые посты)
+                all_links = list(dict.fromkeys(doc_links + cdn_links))[-5:]
+
+                for link in reversed(all_links):
+                    try:
+                        async with session.get(link, headers=headers, timeout=15) as file_resp:
+                            if file_resp.status == 200:
+                                content = await file_resp.text(errors="ignore")
+                                if "#EXTM3U" in content and "#EXTINF:" in content:
+                                    print(f"  -> Найден свежий плейлист ({len(content)} байт)!")
+                                    found_texts.append(content)
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"Ошибка при чтении {tg_url}: {e}")
+
+    return found_texts
+
 async def check_stream(session, semaphore, ch):
     async with semaphore:
         try:
@@ -122,47 +165,63 @@ async def check_stream(session, semaphore, ch):
     return None
 
 async def main():
-    input_file = find_input_file()
-    if not input_file:
-        print("ОШИБКА: В репозитории не найден ни один исходный файл .m3u или .m3u8!")
-        return
-
-    print(f"Найден исходный файл: {input_file}")
-    candidates = parse_source_file(input_file)
-    print(f"Отобрано уникальных каналов по вашим 5 категориям: {len(candidates)}")
-
-    if not candidates:
-        return
-
     async with aiohttp.ClientSession() as session:
-        test_tasks = [check_stream(session, asyncio.Semaphore(5), ch) for ch in candidates[:5]]
-        test_res = await asyncio.gather(*test_tasks)
-        alive_sample = sum(1 for r in test_res if r is not None)
+        # 1. Пытаемся скачать свежие плейлисты из открытых Telegram-каналов
+        tg_texts = await fetch_telegram_playlists(session)
 
-        if alive_sample == 0:
-            print("Сервер не отвечает с IP GitHub, сохраняем весь очищенный список без проверки...")
-            working = candidates
-        else:
-            semaphore = asyncio.Semaphore(CONCURRENCY)
-            tasks = [check_stream(session, semaphore, ch) for ch in candidates]
-            checked = await asyncio.gather(*tasks)
-            working = [ch for ch in checked if ch is not None]
+        # 2. Добавляем ваш локальный файл из репозитория в качестве резервного источника
+        for ext in ("*.m3u", "*.m3u8"):
+            for f in glob.glob(ext):
+                if os.path.basename(f).lower() != OUTPUT_FILE.lower():
+                    with open(f, "r", encoding="utf-8", errors="ignore") as file:
+                        tg_texts.append(file.read())
 
-    working.sort(key=lambda x: (
-        GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER else 99,
-        priority_rank(x["title"]),
-        x["title"].lower()
-    ))
+        if not tg_texts:
+            print("Не найдено ни одного исходного плейлиста.")
+            return
 
-    m3u_lines = [f'#EXTM3U x-tvg-url="{EPG_URL}"']
-    for ch in working:
-        m3u_lines.append(ch["extinf"])
-        m3u_lines.append(ch["url"])
+        # Перебираем найденные листы от самого свежего к старому и ищем рабочий ключ
+        selected_channels = []
+        for idx, text in enumerate(tg_texts, 1):
+            candidates = parse_m3u_text(text)
+            if not candidates:
+                continue
 
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(m3u_lines))
+            print(f"Проверяем лист #{idx} ({len(candidates)} каналов после фильтра)...")
+            test_tasks = [check_stream(session, asyncio.Semaphore(5), ch) for ch in candidates[:5]]
+            test_res = await asyncio.gather(*test_tasks)
+            alive_sample = sum(1 for r in test_res if r is not None)
 
-    print(f"Готово! В итоговый playlist.m3u сохранено {len(working)} каналов.")
+            if alive_sample > 0:
+                print(f"  -> Лист #{idx} рабочий! Фильтруем мертвые каналы...")
+                semaphore = asyncio.Semaphore(CONCURRENCY)
+                tasks = [check_stream(session, semaphore, ch) for ch in candidates]
+                checked = await asyncio.gather(*tasks)
+                selected_channels = [ch for ch in checked if ch is not None]
+                break
+            elif not selected_channels:
+                # Если ни один лист не ответил с IP GitHub, запоминаем первый подходящий как запасной
+                selected_channels = candidates
+
+        if not selected_channels:
+            print("Подходящих каналов не найдено.")
+            return
+
+        selected_channels.sort(key=lambda x: (
+            GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER else 99,
+            priority_rank(x["title"]),
+            x["title"].lower()
+        ))
+
+        m3u_lines = [f'#EXTM3U x-tvg-url="{EPG_URL}"']
+        for ch in selected_channels:
+            m3u_lines.append(ch["extinf"])
+            m3u_lines.append(ch["url"])
+
+        with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
+            f.write("\n".join(m3u_lines))
+
+        print(f"Готово! В playlist.m3u сохранено {len(selected_channels)} каналов.")
 
 if __name__ == "__main__":
     asyncio.run(main())
