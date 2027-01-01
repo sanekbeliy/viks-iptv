@@ -7,13 +7,11 @@ from urllib.parse import urljoin, urlparse
 
 OUTPUT_FILE = "playlist.m3u"
 CHANNELS_FILE = "channels.txt"
-CONCURRENCY = 15
 MAX_MIRRORS = 3
 
 GH_RAW = "https://" + "raw.githubusercontent." + "com/"
 TG_BASE = "https://" + "t.me/s/"
 
-# Только проверенные русско-украинские агрегаторы
 DEFAULT_URLS = [
     GH_RAW + "SmartTVNews/iptv/master/playlist.m3u",
     GH_RAW + "Dimonchik24/IPTV/main/playlist.m3u",
@@ -52,7 +50,6 @@ SKIP_KEYWORDS = [
     "orig", " 50", "ещё больше листов", "community_content"
 ]
 
-# Зарубежные коды и слова, которые отсеивают любые иностранные версии каналов
 FOREIGN_MARKERS = [
     " de", " pl", " tr", " uk", " us", " it", " fr", " ro", " il", " es", " pt", " br",
     " se", " no", " dk", " fi", " nl", " cz", " hr", " rs", " bg", " gr", " ae", " qa",
@@ -79,7 +76,6 @@ def load_custom_lines():
 def is_blocked_domain(url):
     try:
         host = urlparse(url).netloc.lower().split(":")[0]
-        # Отбрасываем домены РФ/РБ и известные заблокированные CDN
         if host.endswith((".ru", ".su", ".by", ".xn--p1ai")):
             return True
     except Exception:
@@ -90,17 +86,13 @@ def is_foreign_channel(title, orig_group):
     t_low = title.lower().strip()
     g_low = orig_group.lower().strip()
 
-    # 1. Отсекаем любые коды стран в названии (например, "Discovery Channel PL" или "Fox TR")
     if any(t_low.endswith(fm) or fm in t_low for fm in FOREIGN_MARKERS):
         return True
 
-    # 2. Отсекаем иностранные группы
     foreign_groups = ["турция", "индия", "румыния", "польша", "германия", "франция", "италия", "испания", "сша", "канада", "бразилия", "арабские", "армения", "грузия", "азербайджан", "узбекистан", "таджикистан", "литва", "латвия", "эстония", "чехия", "хорватия", "швеция", "норвегия", "дания", "финляндия", "нидерланды", "египет", "оаэ", "израиль", "киргизия", "казахстан", "молдавия", "беларусь", "english", "usa", "uk", "germany", "france", "turkey", "poland", "spain", "italy", "romania", "india", "arabic"]
     if any(fg in g_low for fg in foreign_groups):
         return True
 
-    # 3. ЖЕСТКОЕ ПРАВИЛО: Если в названии нет ни одной русской/украинской буквы,
-    # пропускаем канал ТОЛЬКО если его исходная группа написана на кириллице!
     has_cyrillic_title = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', title))
     has_cyrillic_group = bool(re.search(r'[а-яА-ЯёЁіїєґІЇЄҐ]', orig_group))
     
@@ -197,7 +189,6 @@ async def fetch_from_url_or_site(session, url, headers):
             body = await resp.text(errors="ignore")
 
             if "#EXTINF:" in body:
-                print(f"[Плейлист] Скачан: {url[:60]}...")
                 texts.append(body)
                 return texts
 
@@ -211,14 +202,13 @@ async def fetch_from_url_or_site(session, url, headers):
             for rel in rel_links:
                 combined.append(urljoin(str(resp.url), rel))
 
-            unique_sublinks = list(dict.fromkeys(combined))[-6:]
+            unique_sublinks = list(dict.fromkeys(combined))[-5:]
             for sub in unique_sublinks:
                 try:
                     async with session.get(sub, headers=headers, timeout=10) as sub_resp:
                         if sub_resp.status == 200:
                             sub_body = await sub_resp.text(errors="ignore")
                             if "#EXTINF:" in sub_body:
-                                print(f"[Сайт/Агрегатор] Найден лист: {sub[:60]}...")
                                 texts.append(sub_body)
                 except Exception:
                     pass
@@ -226,25 +216,28 @@ async def fetch_from_url_or_site(session, url, headers):
         pass
     return texts
 
-async def verify_stream(session, semaphore, ch):
-    async with semaphore:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-        try:
-            async with session.get(ch["url"], headers=headers, timeout=3) as resp:
-                if resp.status == 200:
-                    content = await resp.text(errors="ignore")
-                    if "#EXTM3U" in content or "#EXT-X-" in content:
-                        return ch
-        except Exception:
-            pass
-    return None
+async def is_playlist_alive(session, channels):
+    """Проверяет ТОЛЬКО 1 канал из списка, чтобы не вызвать блокировку ключа за мультирум"""
+    if not channels:
+        return False
+    # Берем канал из середины списка (первые каналы чаще всего под особой защитой)
+    sample = channels[len(channels) // 2]
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    try:
+        async with session.get(sample["url"], headers=headers, timeout=4) as resp:
+            if resp.status == 200:
+                content = await resp.text(errors="ignore")
+                if "#EXTM3U" in content or "#EXT-X-" in content:
+                    return True
+    except Exception:
+        pass
+    return False
 
 async def main():
     all_target_urls = load_custom_lines()
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
     async with aiohttp.ClientSession() as session:
-        print(f"Сканируем ваши источники ({len(all_target_urls)} шт.)...")
         all_texts = []
         for url in all_target_urls:
             res = await fetch_from_url_or_site(session, url, headers)
@@ -256,39 +249,37 @@ async def main():
                     with open(f, "r", encoding="utf-8", errors="ignore") as file:
                         all_texts.append(file.read())
 
-        raw_candidates = []
-        for text in all_texts:
-            raw_candidates.extend(extract_from_m3u(text))
-
-        unique_by_url = list({ch["url"]: ch for ch in raw_candidates}.values())
-        print(f"Отобрано кандидатов (только СНГ/Украина): {len(unique_by_url)}. Проверяем потоки...")
-
-        semaphore = asyncio.Semaphore(CONCURRENCY)
-        tasks = [verify_stream(session, semaphore, ch) for ch in unique_by_url]
-        checked = await asyncio.gather(*tasks)
-
-        alive = [ch for ch in checked if ch is not None]
-        print(f"Рабочих потоков подтверждено: {len(alive)}")
+        alive_channels = []
+        for idx, text in enumerate(all_texts, 1):
+            parsed = extract_from_m3u(text)
+            if not parsed:
+                continue
+            # Делаем всего 1 мягкий запрос на весь плейлист
+            if await is_playlist_alive(session, parsed):
+                print(f"Источник #{idx}: ключ ЖИВОЙ (+{len(parsed)} каналов)")
+                alive_channels.extend(parsed)
+            else:
+                print(f"Источник #{idx}: ключ ЗАБЛОКИРОВАН или недоступен (пропущен)")
+            await asyncio.sleep(1)
 
         grouped_channels = {}
-        for ch in alive:
+        for ch in alive_channels:
             base_key = f"{ch['group']}_{clean_base_name(ch['title'])}"
             grouped_channels.setdefault(base_key, []).append(ch)
 
         final_list = []
         for base_key, variants in grouped_channels.items():
             variants.sort(key=lambda x: x["q_rank"])
-            
             selected_mirrors = []
             used_domains = set()
-            
+
             for v in variants:
                 if len(selected_mirrors) >= MAX_MIRRORS:
                     break
                 if v["domain"] not in used_domains:
                     selected_mirrors.append(v)
                     used_domains.add(v["domain"])
-            
+
             for v in variants:
                 if len(selected_mirrors) >= MAX_MIRRORS:
                     break
@@ -316,7 +307,7 @@ async def main():
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! В playlist.m3u сохранено {len(final_list)} каналов (с зеркалами).")
+        print(f"Готово! Сохранено {len(final_list)} каналов без риска блокировки.")
 
 if __name__ == "__main__":
     asyncio.run(main())
