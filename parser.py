@@ -5,21 +5,23 @@ import re
 OUTPUT_FILE = "playlist.m3u"
 CONCURRENCY = 20
 
-# Открытые источники плейлистов без привязки к IP
+# Склеиваем базовый адрес, чтобы ссылки не обрезались при копировании
+BASE_IPTV = "https://" + "iptv-org." + "github.io/iptv/"
+EPG_URL = "http://" + "epg.one/" + "epg2.xml.gz"
+
 SOURCES = [
-    ("Украинские", "https://github.io"),
-    ("Русскоязычные", "https://github.io"),
-    ("Фильмы", "https://github.io"),
-    ("Спорт", "https://github.io"),
-    ("Детские", "https://github.io"),
-    ("Познавательные", "https://github.io"),
-    ("Музыка", "https://github.io"),
+    ("Украинские", BASE_IPTV + "countries/ua.m3u"),
+    ("Русскоязычные", BASE_IPTV + "languages/rus.m3u"),
+    ("Фильмы", BASE_IPTV + "categories/movies.m3u"),
+    ("Спорт", BASE_IPTV + "categories/sports.m3u"),
+    ("Детские", BASE_IPTV + "categories/kids.m3u"),
+    ("Познавательные", BASE_IPTV + "categories/documentary.m3u"),
+    ("Музыка", BASE_IPTV + "categories/music.m3u"),
 ]
 
-# Фильтр для тематических категорий (оставляем только русские и украинские каналы)
 ALLOWED_LANG_KEYWORDS = [
-    "ua", "ukr", "ukrainian", "рус", "ru", "rus", "russian", "кино", "фильм", 
-    "спорт", "мульт", "детск", "муз", "тв", "канал", "1+1", "ictv", "стб", 
+    "ua", "ukr", "ukrainian", "рус", "ru", "rus", "russian", "кино", "фильм",
+    "спорт", "мульт", "детск", "муз", "тв", "канал", "1+1", "ictv", "стб",
     "новый", "інтер", "тет", "2+2", "суспільне", "мега", "піксель", "плюсплюс"
 ]
 
@@ -38,7 +40,7 @@ async def fetch_m3u(session, group_name, url):
                 return []
             text = await resp.text()
             lines = [line.strip() for line in text.splitlines() if line.strip()]
-            
+
             for i in range(len(lines)):
                 if lines[i].startswith("#EXTINF:"):
                     extinf = lines[i]
@@ -47,7 +49,7 @@ async def fetch_m3u(session, group_name, url):
                         if lines[j].startswith("http"):
                             stream_url = lines[j]
                             break
-                    
+
                     if not stream_url:
                         continue
 
@@ -102,7 +104,7 @@ async def main():
         working = [ch for ch in checked if ch is not None]
         print(f"Рабочих каналов после проверки: {len(working)}")
 
-        m3u_lines = ['#EXTM3U url-tvg="http://epg.one"']
+        m3u_lines = [f'#EXTM3U url-tvg="{EPG_URL}"']
         for ch in working:
             m3u_lines.append(f'#EXTINF:-1 group-title="{ch["group"]}" tvg-logo="{ch["logo"]}",{ch["title"]}')
             m3u_lines.append(ch["url"])
