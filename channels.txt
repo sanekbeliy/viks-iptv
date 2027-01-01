@@ -20,3 +20,4 @@ http://80e69c153b51.mylistbest.net/playlists/uplist/e1c181e3e3825803ebe11a1660df
 http://cdntv.online/high/pr3iyve5nxj2/playlist.m3u8
 https://vexfile.com/download/KRSj5vAj3t
 https://raw.githubusercontent.com/ngrch/iptv/refs/heads/main/ru_full.m3u
+https://raw.githubusercontent.com/Dimonovich/TV/refs/heads/Dimonovich/FREE/TV
