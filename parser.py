@@ -1,120 +1,118 @@
 import asyncio
-from playwright.async_api import async_playwright
+import aiohttp
+import re
 
-BASE_URL = "https://viks.tv"
 OUTPUT_FILE = "playlist.m3u"
-CONCURRENCY = 5
+CONCURRENCY = 20  # Проверяем 20 каналов одновременно (весь процесс займет ~1-2 минуты)
 
-CATEGORIES = [
-    ("Популярные", "https://viks.tv"),
-    ("Фильмы и сериалы", "https://viks.tv"),
-    ("Развлекательные", "https://viks.tv"),
-    ("Спортивные", "https://viks.tv"),
-    ("Футбольные", "https://viks.tv"),
-    ("Детские", "https://viks.tv"),
-    ("Образовательные", "https://viks.tv"),
-    ("Музыкальные", "https://viks.tv"),
-    ("Новостные", "https://viks.tv"),
-    ("Спутниковые HD", "https://viks.tv"),
-    ("Все каналы", "https://viks.tv")
+# Открытые источники плейлистов без привязки к IP
+SOURCES = [
+    ("Украинские", "https://github.io"),
+    ("Русскоязычные", "https://github.io"),
+    ("Фильмы", "https://github.io"),
+    ("Спорт", "https://github.io"),
+    ("Детские", "https://github.io"),
+    ("Познавательные", "https://github.io"),
+    ("Музыка", "https://github.io"),
 ]
 
-async def extract_channels_from_page(page, url, group_name):
+# Фильтр для тематических категорий (оставляем только русские и украинские каналы)
+ALLOWED_LANG_KEYWORDS = [
+    "ua", "ukr", "ukrainian", "рус", "ru", "rus", "russian", "кино", "фильм", 
+    "спорт", "мульт", "детск", "муз", "тв", "канал", "1+1", "ictv", "стб", 
+    "новый", "інтер", "тет", "2+2", "суспільне", "мега", "піксель", "плюсплюс"
+]
+
+def is_relevant(title, extinf, group_name):
+    if group_name in ["Украинские", "Русскоязычные"]:
+        return True
+    text = (title + " " + extinf).lower()
+    return any(kw in text for kw in ALLOWED_LANG_KEYWORDS)
+
+async def fetch_m3u(session, group_name, url):
+    channels = []
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        return await page.evaluate("""(groupName) => {
-            const items = [];
-            const links = document.querySelectorAll('a[href*=".html"]');
-            links.forEach(a => {
-                const img = a.querySelector('img');
-                const title = a.innerText.trim() || (img ? img.alt.trim() : '');
-                const logo = img ? img.src : '';
-                if (title && a.href && !a.href.includes('news') && !a.href.includes('programm')) {
-                    items.push({ title, url: a.href, logo, group: groupName });
-                }
-            });
-            return items;
-        }""", group_name)
-    except Exception:
-        return []
+        async with session.get(url, timeout=15) as resp:
+            if resp.status != 200:
+                return []
+            text = await resp.text()
+            lines = [line.strip() for line in text.splitlines() if line.strip()]
+            
+            for i in range(len(lines)):
+                if lines[i].startswith("#EXTINF:"):
+                    extinf = lines[i]
+                    # Ищем следующую строку со ссылкой
+                    stream_url = ""
+                    for j in range(i + 1, min(i + 4, len(lines))):
+                        if lines[j].startswith("http"):
+                            stream_url = lines[j]
+                            break
+                    
+                    if not stream_url:
+                        continue
 
-async def check_channel(context, semaphore, ch, idx, total):
+                    title = extinf.split(",")[-1].strip()
+                    if not is_relevant(title, extinf, group_name):
+                        continue
+
+                    # Извлекаем логотип
+                    logo_match = re.search(r'tvg-logo="([^"]*)"', extinf)
+                    logo = logo_match.group(1) if logo_match else ""
+
+                    channels.append({
+                        "title": title,
+                        "url": stream_url,
+                        "logo": logo,
+                        "group": group_name
+                    })
+    except Exception as e:
+        print(f"Ошибка загрузки {group_name}: {e}")
+    return channels
+
+async def check_stream(session, semaphore, ch):
     async with semaphore:
-        page = await context.new_page()
-        stream_url = None
-
-        async def handle_request(request):
-            nonlocal stream_url
-            if ".m3u8" in request.url and not stream_url:
-                stream_url = request.url
-
-        page.on("request", handle_request)
-
         try:
-            await page.goto(ch["url"], wait_until="domcontentloaded", timeout=15000)
-            for _ in range(8):
-                if stream_url:
-                    break
-                await asyncio.sleep(0.5)
-
-            if not stream_url:
-                for frame in page.frames:
-                    try:
-                        await frame.click("body", timeout=800)
-                    except Exception:
-                        pass
-                await asyncio.sleep(2)
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            async with session.get(ch["url"], headers=headers, timeout=8) as resp:
+                if resp.status == 200:
+                    content = await resp.text(errors="ignore")
+                    # Проверяем, что в ответе действительно видеоманифест HLS
+                    if "#EXTM3U" in content or "#EXT-X-" in content:
+                        return ch
         except Exception:
             pass
-        finally:
-            page.remove_listener("request", handle_request)
-            await page.close()
-
-        status = "OK" if stream_url else "Нет потока"
-        print(f"[{idx}/{total}] {ch['title']} -> {status}")
-        return ch, stream_url
+    return None
 
 async def main():
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-        page = await context.new_page()
+    async with aiohttp.ClientSession() as session:
+        print("Скачиваем списки каналов из открытых источников...")
+        raw_channels = {}
+        for group_name, url in SOURCES:
+            found = await fetch_m3u(session, group_name, url)
+            print(f"  {group_name}: найдено {len(found)} кандидатов")
+            for ch in found:
+                if ch["url"] not in raw_channels:
+                    raw_channels[ch["url"]] = ch
 
-        channels_map = {}
-        print("Собираем список каналов...")
-        for group_name, cat_url in CATEGORIES:
-            found = await extract_channels_from_page(page, cat_url, group_name)
-            for item in found:
-                if item["url"] not in channels_map:
-                    channels_map[item["url"]] = item
-
-        await page.close()
-
-        channels = list(channels_map.values())
-        print(f"Всего каналов для проверки: {len(channels)}")
+        candidates = list(raw_channels.values())
+        print(f"Всего уникальных ссылок для проверки: {len(candidates)}")
 
         semaphore = asyncio.Semaphore(CONCURRENCY)
-        tasks = [
-            check_channel(context, semaphore, ch, idx, len(channels))
-            for idx, ch in enumerate(channels, 1)
-        ]
-        results = await asyncio.gather(*tasks)
+        tasks = [check_stream(session, semaphore, ch) for ch in candidates]
+        checked = await asyncio.gather(*tasks)
 
-        await browser.close()
+        working = [ch for ch in checked if ch is not None]
+        print(f"Рабочих каналов после проверки: {len(working)}")
 
         m3u_lines = ['#EXTM3U url-tvg="http://epg.one"']
-        for ch, stream_url in results:
-            if stream_url:
-                m3u_lines.append(f'#EXTINF:-1 group-title="{ch["group"]}" tvg-logo="{ch["logo"]}",{ch["title"]}')
-                m3u_lines.append(f'#EXTVLCOPT:http-referrer={BASE_URL}')
-                m3u_lines.append(stream_url)
+        for ch in working:
+            m3u_lines.append(f'#EXTINF:-1 group-title="{ch["group"]}" tvg-logo="{ch["logo"]}",{ch["title"]}')
+            m3u_lines.append(ch["url"])
 
         with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
             f.write("\n".join(m3u_lines))
 
-        print(f"Готово! Собрано каналов: {len(m3u_lines) // 3}")
+        print(f"Готово! Файл {OUTPUT_FILE} обновлен.")
 
 if __name__ == "__main__":
     asyncio.run(main())
